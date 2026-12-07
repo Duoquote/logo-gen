@@ -150,6 +150,25 @@ What I've checked on an RTX 3080 (10 GB) on Windows: the install, cancel, resume
 
 ![Local models](screenshots/local-models.png)
 
+### When a local model crashes
+
+Local models run in a separate process, not in the server. Running out of GPU memory is an ordinary Python error, and we handle it by splitting the batch (see Limits and speed). Some failures can't be caught like that, though: an access violation inside CUDA or bitsandbytes, a CUDA error that leaves the GPU unusable for the rest of the process, a driver reset, or the system killing the process for memory. Before, any of those took the whole app down. Now they only end the runner process, and the server:
+
+- says what happened in the job's status line, for example "The local model process crashed (access violation) while rendering a batch of 4 at 1024 px."
+- starts a new runner and retries the images it didn't get back, with safer settings: one image at a time first, then one resolution notch down (1024 to 768 px for the large models), then low-memory VAE and attention modes, then sequential CPU offload where the model supports it. The 4-bit models don't: diffusers fails on bitsandbytes weights there.
+- stops after 4 retries and marks the remaining images failed, with the reason, in the grid.
+- remembers per model and GPU what crashed and what worked, so the next job starts from the settings that worked. The Models page says so ("Runs one image at a time after a crash (access violation) on Dec 7.") and has a Reset button. The speed test starts from the same settings and skips batch sizes that crashed.
+
+A hang counts as a crash too. If the runner stops sending its heartbeat, or a step takes far longer than the ones before it (10 times the slowest step, and at least 3 minutes), it's killed and the job retries. Cancel asks the runner to stop after the current step, and kills it if it hasn't within 20 seconds. When the server exits, the runner unloads the model and exits with it. Whatever the runner prints goes to the server console with a `[local-model]` prefix, so the lines before a crash are there to read.
+
+The model stays loaded in the runner between jobs, so a warm job costs about the same as before. With Z-Image Turbo on my RTX 3080, a warm 1024 px image took 27.9 s in the server process and 28.1 to 28.7 s through the runner (two runs of four images). A batch of 2 took 52.4 s before and 55.4 to 56.2 s after. Encoding a 1024 px PNG and passing it back measures about 0.1 s, so I haven't pinned down where the extra seconds on the batch of 2 go.
+
+I also tried it with a real access violation injected into Z-Image Turbo at step 3 of a batch of 2, with the model on the GPU. The server stayed up, the job retried one image at a time and finished both images, and the next job started one at a time without crashing.
+
+Real-ESRGAN upscaling and rembg background removal run in a second runner the same way. A crash there is retried once and then reported as an error, and the app stays up.
+
+To try the failure states without a broken GPU, start the app with `LOGO_GEN_TEST_MODELS=1`, which adds two fake models that need no weights, and `LOGO_GEN_TEST_CRASH`, which makes the runner crash or hang at a chosen step, for example `LOGO_GEN_TEST_CRASH="test-tiny:segfault@2:batch>1"`. The format is at the top of `local_models/runner.py`.
+
 ## Limits and speed
 
 Settings, Limits and throughput, has caps on how many images one model makes per request: 8 for OpenRouter models and 16 for local ones by default, plus per-model overrides. The image count pickers on the Generate and Designer pages stop at the cap, and the server checks it again, so a request over the cap gets trimmed and the job says so.

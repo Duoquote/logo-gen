@@ -69,6 +69,7 @@ Gotchas:
 - If 7860 is taken, it uses the next free port and prints it. Read the printed URL instead of assuming the port.
 - The first local model install also installs PyTorch and diffusers into `.venv` (about 2.5 GB for CUDA builds) before the model itself. Cloud-only use never downloads them.
 - Gated models (FLUX.1 schnell) need the license accepted on Hugging Face by the token's owner and `HF_TOKEN` set. `POST /api/local-models/<id>/check-access` says whether that's done. You can't accept the license for them.
+- Local models run in a separate runner process, so a native crash there doesn't take the server down. The job retries the missing images with safer settings (one at a time, then one resolution notch lower, then memory-saving modes) and says so in `notes`. Images it gives up on are in the job's `result.failed`, each group with a `reason`. `GET /api/local-models` has each model's crash history in `safety`, and new jobs start from the settings that worked; `DELETE /api/local-models/<id>/safety` resets it.
 - Without a GPU, or with `LOGO_GEN_DEVICE=cpu`, local generation is limited to SD-Turbo. Everything else works: OpenRouter, the library, background removal and Lanczos upscaling.
 - OpenRouter errors come back with a `kind`: `bad_key`, `credits`, `key_limit`, `rate_limit` (with `retry_after`) or `unavailable`.
 
