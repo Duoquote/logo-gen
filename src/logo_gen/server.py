@@ -30,7 +30,8 @@ from logo_gen.config import (
     update_settings,
 )
 from logo_gen.jobs import jobs
-from logo_gen.local_models import manager
+from logo_gen.local_models import manager, safety, supervisor
+from logo_gen.local_models.supervisor import WorkerError
 from logo_gen.local_models.registry import MODELS
 from logo_gen.prompting import preferences, profiles
 from logo_gen.prompting.render import render_direction
@@ -53,6 +54,8 @@ async def lifespan(app: FastAPI):
     for t in background:
         t.cancel()
     await manager.shutdown()
+    # Stop the runner processes so no GPU memory stays held after the server exits.
+    await asyncio.to_thread(supervisor.shutdown_all)
 
 
 def _warm_rembg() -> None:
@@ -90,6 +93,11 @@ async def _local_llm_error(_: Request, e: LocalLLMError):
 @app.exception_handler(ValueError)
 async def _value_error(_: Request, e: ValueError):
     return JSONResponse({"error": str(e), "kind": "bad_request"}, status_code=400)
+
+
+@app.exception_handler(WorkerError)
+async def _worker_error(_: Request, e: WorkerError):
+    return JSONResponse({"error": e.message, "kind": "local_runner"}, status_code=502)
 
 
 @app.exception_handler(turns.TurnBusy)
@@ -246,7 +254,8 @@ _last_refresh = 0.0
 
 @app.get("/api/local-models")
 async def list_local_models():
-    """Local models with install state, download progress, device support, batch size and caps."""
+    """Local models with install state, download progress, device support, batch size, caps, and `safety`: what
+    crashed the local model process before and the settings jobs start from because of it (null if nothing did)."""
     global _last_refresh
     if time.time() - _last_refresh > manager.REMOTE_TTL:
         _last_refresh = time.time()
@@ -261,8 +270,9 @@ async def list_local_models():
             "batch_source": "calibrated" if chosen else "default",
             "calibration": library.get_calibration(spec.id),
             "cap": s.cap_for(m["ref"]),
+            "safety": safety.summary(spec),
         })
-    return {"models": models, "system": system.info(), "runtime": runtime.status()}
+    return {"models": models, "system": system.info(), "runtime": runtime.status(), "runner": supervisor.status()}
 
 
 def _spec(model_id: str):
@@ -304,22 +314,31 @@ async def calibrate_local_model(model_id: str):
     max_batch = min(get_settings().cap_for(f"local/{spec.id}"), 16)
 
     async def fn(job):
-        from logo_gen.local_models import diffusion
-
         def on_status(msg: str) -> None:
             job.message = msg
             if msg.startswith("Testing a batch of "):
                 job.done += 1
 
         job.progress(done=0, total=len([b for b in (1, 2, 3, 4, 6, 8, 12, 16) if b <= max_batch]))
-        data = await asyncio.to_thread(diffusion.calibrate, spec.id, max_batch, on_status, lambda: job.cancelled)
+        data = await asyncio.to_thread(supervisor.calibrate, spec, max_batch, on_status, lambda: job.cancelled)
+        if not data.get("results"):  # cancelled before anything was measured: keep the last speed test
+            return
         library.save_calibration(spec.id, data)
+        job.notes.extend(data.get("notes") or [])
         job.result.update(data)
         best = data["options"][0] if data["options"] else None
         job.message = f"Fastest: batch of {best['batch']}, {best['per_image']} s per image" if best else "No batch size worked"
         job.done = job.total
 
     return jobs.start("calibrate", f"Speed test: {spec.name}", fn).to_dict()
+
+
+@app.delete("/api/local-models/{model_id}/safety")
+async def reset_local_model_safety(model_id: str):
+    """Forget the crash history for a local model on this device, so jobs start from the normal settings again."""
+    spec = _spec(model_id)
+    safety.reset(spec)
+    return {"ok": True, "safety": None}
 
 
 @app.post("/api/local-models/{model_id}/install")
@@ -363,7 +382,11 @@ async def list_jobs():
 
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
-    """One job: status (running, done, error, cancelled), done/total, message, image_ids, cost, byok, notes, errors."""
+    """One job: status (running, done, error, cancelled), done/total, message, image_ids, cost, byok, notes, errors.
+
+    `result.failed` lists images that were not made, with the reason (for example a local model that kept
+    crashing), and `result.recovered` the local models that crashed and then worked with safer settings.
+    """
     job = jobs.get(job_id)
     if not job:
         raise _not_found("Job")
@@ -1100,7 +1123,15 @@ def _derived_meta(img: dict) -> dict:
 async def upscale(image_id: str, body: UpscaleIn):
     """Upscale an image (methods from GET /api/tools). Returns the new image, kept as a child of the original."""
     img, src = _raster_source(image_id)
-    out = await run_in_threadpool(upscaler.upscale_image, src, body.method, body.scale)
+    if body.scale not in upscaler.SCALES.values():
+        raise ValueError(f"Scale must be one of {sorted(upscaler.SCALES.values())}")
+    if body.method in upscaler.AI_METHODS:
+        if not system.local_stack_installed():
+            raise ValueError("Real-ESRGAN needs local model support (PyTorch). Install it on the Models page, or use Lanczos.")
+        # On the GPU in a separate process, so a native crash can't take the server down.
+        out = await run_in_threadpool(supervisor.upscale, src, body.method, body.scale)
+    else:
+        out = await run_in_threadpool(upscaler.upscale_image, src, body.method, body.scale)
     return library.add_image(out, "upscaled", parent_id=image_id, note=f"{body.method} {body.scale}x", **_derived_meta(img))
 
 
@@ -1123,7 +1154,10 @@ async def remove_background(image_id: str, body: BackgroundIn):
         )
         note = f"color key {body.tolerance}"
     else:
-        out = await run_in_threadpool(postprocess.remove_background, src, body.model, body.alpha_matting, body.erode_pixels)
+        if body.model not in postprocess.MODELS:
+            raise ValueError(f"Unknown background model {body.model}")
+        # onnxruntime runs in the image-tools process, so a native crash there can't take the server down.
+        out = await run_in_threadpool(supervisor.remove_background, src, body.model, body.alpha_matting, body.erode_pixels)
         note = body.model
     return library.add_image(out, "cleaned", parent_id=image_id, note=note, **_derived_meta(img))
 

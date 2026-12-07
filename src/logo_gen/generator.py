@@ -43,6 +43,14 @@ def _save(data: bytes, media_type: str, model: str, seed: int | None) -> tuple[P
     return p, "image/png"
 
 
+def _save_png(data: bytes, model: str) -> Path:
+    """Local images arrive from the runner as finished PNG bytes."""
+    paths.GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    p = paths.GENERATED_DIR / f"{_slug(model)}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.png"
+    p.write_bytes(data)
+    return p
+
+
 def _friendly(e: BaseException) -> str:
     msg = getattr(e, "message", None) or str(e) or e.__class__.__name__
     if "CUDA out of memory" in msg or "OutOfMemoryError" in e.__class__.__name__:
@@ -219,50 +227,116 @@ async def run(
             job.message = f"{job.done}/{job.total} done"
 
     async def local(model: str, ps: list[dict], per: int) -> None:
-        """All images for one local model, batched across directions by the saved profile."""
-        from logo_gen.local_models import diffusion
+        """All images for one local model, batched across directions by the saved profile.
+
+        Batches run in the runner process (local_models/supervisor.py). When it crashes or
+        hangs, the images it hadn't returned yet are retried with safer settings
+        (local_models/safety.py); when nothing safer is left, they are marked failed with
+        the reason. What worked is remembered, so the next job starts there.
+        """
+        from logo_gen.local_models import safety, supervisor
         from logo_gen.local_models.registry import MODELS
 
         model_id = model.removeprefix(LOCAL_PREFIX)
         spec = MODELS.get(model_id)
-        batch = max(1, int(s.local_batch.get(model_id) or (spec.max_batch if spec else 1)))
         items = [(p, rendered[(model, i)], random.randint(1, 2**31 - 1)) for i, p in enumerate(ps) for _ in range(per)]
+        if spec is None:
+            job.errors.append(f"{model}: unknown local model")
+            job.done += len(items)
+            return
+        batch = max(1, int(s.local_batch.get(model_id) or spec.max_batch))
         options = rendered[(model, 0)].params if ps else {}
-        name = spec.name if spec else model_id
-        async with local_sem:
-            for i in range(0, len(items), batch):
-                if job.cancelled:
-                    return
-                chunk = items[i : i + batch]
-                t0 = time.time()
+        name = spec.name
 
-                def on_step(step: int, total: int, size: int = len(chunk)) -> None:
-                    job.message = f"{name}: batch of {size}, step {step}/{total}"
+        def fail(indices: list[int], reason: str) -> None:
+            if not indices:
+                return
+            job.errors.append(f"{name}: {reason}")
+            job.done += len(indices)
+            job.result.setdefault("failed", []).append({
+                "model": model, "count": len(indices), "reason": reason,
+                "concepts": sorted({items[i][0].get("concept", "") for i in indices} - {""}),
+            })
+
+        async with local_sem:
+            settings, note = safety.start_settings(spec, batch, int(options.get("resolution") or spec.resolution))
+            if note:
+                job.notes.append(note)
+            first = settings
+            crashes: list[supervisor.WorkerCrashed] = []
+            known_good = False
+            retry_tag = ""
+            pending = list(range(len(items)))
+            while pending and not job.cancelled:
+                chunk = pending[: settings.batch]
+                got: set[int] = set()
+                t0 = time.time()
+                where = f"batch of {len(chunk)} at {settings.resolution} px"
+
+                def on_step(step: int, total: int, where: str = where) -> None:
+                    job.message = f"{name}: {where}, step {step}/{total}{retry_tag}"
 
                 def on_status(msg: str) -> None:
-                    job.message = msg
+                    job.message = msg + retry_tag
                     if "out of memory" in msg.lower() and msg not in job.notes:
                         job.notes.append(msg)
 
+                def on_image(index: int, data: bytes, chunk: list[int] = chunk, got: set[int] = got, t0: float = t0) -> None:
+                    i = chunk[index]
+                    prompt, r, seed = items[i]
+                    p = _save_png(data, model)
+                    record(p, "image/png", model, prompt, r, seed, 0.0, (time.time() - t0) / len(chunk))
+                    library.add_cost("image", model=model, job_id=job.id, chat_id=chat_id, images=1, local=True)
+                    got.add(i)
+                    job.local_images += 1
+                    job.done += 1
+
                 try:
-                    images = await asyncio.to_thread(
-                        diffusion.generate, model_id, [r.prompt for _, r, _ in chunk], [sd for _, _, sd in chunk],
-                        on_step, on_status, lambda: job.cancelled,
-                        [r.negative_prompt for _, r, _ in chunk], options,
+                    await asyncio.to_thread(
+                        supervisor.generate, model_id, [items[i][1].prompt for i in chunk], [items[i][2] for i in chunk],
+                        settings, on_step, on_status, on_image, lambda: job.cancelled,
+                        [items[i][1].negative_prompt for i in chunk], options,
                     )
-                except Exception as e:  # noqa: BLE001
-                    job.errors.append(f"{model}: {_friendly(e)}")
-                    job.done += len(items) - i
+                except supervisor.WorkerCrashed as e:
+                    pending = [i for i in pending if i not in got]
+                    doing = "one image" if len(chunk) == 1 else f"a batch of {len(chunk)}"
+                    reason = e.reason(f"rendering {doing} at {settings.resolution} px")
+                    await asyncio.to_thread(safety.record_crash, spec, settings, e.cause)
+                    crashes.append(e)
+                    nxt = safety.next_settings(spec, settings)
+                    if nxt is None or len(crashes) > safety.MAX_RETRIES:
+                        tried = f" Tried {len(crashes)} times, down to {settings.describe()}." if len(crashes) > 1 else ""
+                        fail(pending, reason + tried)
+                        return
+                    job.notes.append(f"{name}: {reason} Retried {nxt.what_changed(settings)}.")
+                    retry_tag = f" (retry {len(crashes)} of {safety.MAX_RETRIES} after a crash)"
+                    job.message = f"{name}: {reason} Retrying {nxt.what_changed(settings)}."
+                    settings = nxt
+                    continue
+                except supervisor.WorkerError as e:
+                    pending = [i for i in pending if i not in got]
+                    fail(pending, _friendly(MemoryError("CUDA out of memory")) if e.oom else _friendly(e))
                     return
-                took = (time.time() - t0) / max(len(images), 1)
-                for im, (prompt, r, seed) in zip(images, chunk):
-                    buf = io.BytesIO()
-                    im.save(buf, format="PNG")
-                    p, mt = await asyncio.to_thread(_save, buf.getvalue(), "image/png", model, seed)
-                    record(p, mt, model, prompt, r, seed, 0.0, took)
-                job.local_images += len(images)
-                library.add_cost("image", model=model, job_id=job.id, chat_id=chat_id, images=len(images), local=True)
-                job.done += len(chunk)
+                except Exception as e:  # noqa: BLE001
+                    pending = [i for i in pending if i not in got]
+                    fail(pending, _friendly(e))
+                    return
+                pending = [i for i in pending if i not in got]
+                if job.cancelled:
+                    return
+                missing = [i for i in chunk if i not in got]
+                if missing:
+                    pending = [i for i in pending if i not in missing]
+                    fail(missing, "The local model returned no image.")
+                elif crashes and not known_good:
+                    known_good = True
+                    await asyncio.to_thread(safety.record_success, spec, settings)
+            if known_good:
+                cause = crashes[-1].cause
+                job.notes.append(f"{name}: retried {settings.what_changed(first)} after a crash ({cause}). "
+                                 "New jobs start from these settings; reset them on the Models page.")
+                job.result.setdefault("recovered", []).append(
+                    {"model": model, "from": first.to_dict(), "to": settings.to_dict(), "cause": cause, "crashes": len(crashes)})
 
     coros = []
     for m, (ps, per) in work.items():
@@ -277,4 +351,5 @@ async def run(
         job.status = "error"
         job.message = job.errors[0]
     else:
-        job.message = f"{n} image{'s' if n != 1 else ''}" + (f", {len(job.errors)} failed" if job.errors else "")
+        failed = max(len(job.errors), job.done - n)  # done counts images given up on too
+        job.message = f"{n} image{'s' if n != 1 else ''}" + (f", {failed} failed" if job.errors else "")

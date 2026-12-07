@@ -144,7 +144,8 @@ Query:
 
 ### GET /api/local-models
 
-Local models with install state, download progress, device support, batch size and caps.
+Local models with install state, download progress, device support, batch size, caps, and `safety`: what
+crashed the local model process before and the settings jobs start from because of it (null if nothing did).
 
 ### GET /api/local-stack
 
@@ -153,6 +154,10 @@ Local models with install state, download progress, device support, batch size a
 ### POST /api/local-models/{model_id}/calibrate
 
 Speed test for a local model: times batch sizes and peak VRAM. Returns a job; its result has the options.
+
+### DELETE /api/local-models/{model_id}/safety
+
+Forget the crash history for a local model on this device, so jobs start from the normal settings again.
 
 ### POST /api/local-models/{model_id}/install
 
@@ -177,6 +182,9 @@ Recent jobs, newest first.
 ### GET /api/jobs/{job_id}
 
 One job: status (running, done, error, cancelled), done/total, message, image_ids, cost, byok, notes, errors.
+
+`result.failed` lists images that were not made, with the reason (for example a local model that kept
+crashing), and `result.recovered` the local models that crashed and then worked with safer settings.
 
 ### POST /api/jobs/{job_id}/cancel
 

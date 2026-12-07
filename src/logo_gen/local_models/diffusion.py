@@ -1,8 +1,13 @@
-"""Run installed local models with diffusers. One pipeline is kept in memory."""
+"""Run installed local models with diffusers. One pipeline is kept in memory.
+
+This runs inside the runner process (runner.py), never in the server: a native crash
+here takes down only that process, and the server restarts it (supervisor.py).
+"""
 
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 import time
 from typing import Callable
@@ -15,7 +20,11 @@ from logo_gen.local_models.registry import MODELS, LocalModel
 
 _lock = threading.Lock()
 _pipe = None
-_pipe_id: str | None = None
+_pipe_key: tuple[str, int] | None = None  # (model id, memory level)
+
+# Set by runner.py for the crash-injection tests: called before every step with
+# (model id, step, batch size, resolution, memory level).
+step_hook: Callable[[str, int, int, int, int], None] | None = None
 
 
 def _torch():
@@ -34,7 +43,13 @@ def _nf4(torch, components: list[str]):
     )
 
 
-def _load(spec: LocalModel):
+def _load(spec: LocalModel, level: int = 0):
+    if spec.pipeline == "fake":
+        from logo_gen.local_models import fake
+
+        pipe = fake.load()
+        _save_memory(pipe, spec, level, "cpu")
+        return pipe
     torch = _torch()
     path = str(model_dir(spec))
     device = system.device_kind()
@@ -78,55 +93,81 @@ def _load(spec: LocalModel):
     else:
         raise ValueError(f"unknown pipeline {spec.pipeline}")
     pipe.set_progress_bar_config(disable=True)
+    _save_memory(pipe, spec, level, device)
     return pipe
 
 
+def _save_memory(pipe, spec: LocalModel, level: int, device: str) -> None:
+    """Turn on the memory-saving modes for a level (safety.LEVELS) that this pipeline has."""
+    if level >= 1:
+        vae = getattr(pipe, "vae", None)
+        for name in ("enable_slicing", "enable_tiling"):
+            fn = getattr(vae, name, None)
+            if fn:
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001  (some VAEs don't support it; skip that mode)
+                    pass
+        # Attention slicing only helps UNet pipelines; the transformer ones already use SDPA.
+        if spec.pipeline in ("sd", "fake") and hasattr(pipe, "enable_attention_slicing"):
+            pipe.enable_attention_slicing()
+    if level >= 2 and (device == "cuda" or spec.pipeline == "fake"):
+        pipe.enable_sequential_cpu_offload()
+
+
+def _free() -> None:
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def unload(model_id: str | None = None) -> None:
-    global _pipe, _pipe_id
+    global _pipe, _pipe_key
     with _lock:
-        if model_id is None or _pipe_id == model_id:
+        if model_id is None or (_pipe_key and _pipe_key[0] == model_id):
             _pipe = None
-            _pipe_id = None
-            gc.collect()
-            try:
-                torch = _torch()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except ImportError:
-                pass
+            _pipe_key = None
+            _free()
 
 
-def _get(spec: LocalModel, on_status: Callable[[str], None]):
-    global _pipe, _pipe_id
-    if _pipe_id == spec.id and _pipe is not None:
+def loaded() -> str | None:
+    return _pipe_key[0] if _pipe_key else None
+
+
+def _get(spec: LocalModel, level: int, on_status: Callable[[str], None]):
+    global _pipe, _pipe_key
+    if _pipe_key == (spec.id, level) and _pipe is not None:
         return _pipe
     if _pipe is not None:
         on_status("Unloading previous model")
     _pipe = None
-    _pipe_id = None
-    gc.collect()
-    torch = _torch()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _pipe_key = None
+    _free()
     on_status(f"Loading {spec.name} (first run takes a while)")
-    _pipe = _load(spec)
-    _pipe_id = spec.id
+    _pipe = _load(spec, level)
+    _pipe_key = (spec.id, level)
     return _pipe
 
 
-def _is_oom(e: BaseException) -> bool:
+def is_oom(e: BaseException) -> bool:
     return "OutOfMemoryError" in type(e).__name__ or "out of memory" in str(e).lower()
 
 
-def _free(torch) -> None:
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+# A CUDA error other than out-of-memory leaves the context unusable: every later call fails
+# too, so the runner process has to be restarted, the same as after a native crash.
+_FATAL = ("cuda error", "illegal memory access", "device-side assert", "unspecified launch failure",
+          "cublas_status", "cudnn_status", "cuda driver", "misaligned address", "an illegal instruction")
+
+
+def is_fatal(e: BaseException) -> bool:
+    text = f"{type(e).__name__}: {e}".lower()
+    return not is_oom(e) and any(k in text for k in _FATAL)
 
 
 def _run(
     pipe, spec: LocalModel, prompts: list[str], seeds: list[int], on_step, should_stop,
-    negatives: list[str] | None = None, options: dict | None = None,
+    negatives: list[str] | None = None, options: dict | None = None, level: int = 0,
 ) -> list[Image.Image]:
     """One pipeline call: one image per (prompt, seed) pair.
 
@@ -139,16 +180,23 @@ def _run(
     steps = int(options.get("steps") or spec.steps)
     guidance = float(options.get("guidance", spec.guidance))
     size = int(options.get("resolution") or spec.resolution)
-    torch = _torch()
-    # CPU generators give the same image for a seed on every device.
-    generators = [torch.Generator("cpu").manual_seed(int(s)) for s in seeds]
+    if spec.pipeline == "fake":
+        generators: list = list(seeds)
+    else:
+        torch = _torch()
+        # CPU generators give the same image for a seed on every device.
+        generators = [torch.Generator("cpu").manual_seed(int(s)) for s in seeds]
 
     def callback(p, step: int, timestep, kwargs):
         on_step(step + 1, steps)
         if should_stop():
             p._interrupt = True
+        elif step_hook and step + 1 < steps:
+            step_hook(spec.id, step + 2, len(seeds), size, level)
         return kwargs
 
+    if step_hook:
+        step_hook(spec.id, 1, len(seeds), size, level)
     kwargs = dict(
         prompt=list(prompts),
         num_inference_steps=steps,
@@ -166,26 +214,34 @@ def _run(
     return list(pipe(**kwargs).images)
 
 
-def _run_stepping_down(pipe, spec, prompts, seeds, on_step, on_status, should_stop, negatives=None, options=None) -> list[Image.Image]:
-    """Run a batch; on out-of-memory, free VRAM and retry as two halves, down to one image."""
-    torch = _torch()
-    negatives = negatives or [""] * len(prompts)
+def _run_stepping_down(
+    pipe, spec, prompts, seeds, on_step, on_status, should_stop, negatives, options, level, on_images, offset=0,
+) -> int:
+    """Run a batch; on out-of-memory, free VRAM and retry as two halves, down to one image.
+
+    Images go to on_images(first index, images) as each sub-batch finishes, so a crash
+    later in the batch doesn't lose them. Returns how many were made.
+    """
     try:
-        return _run(pipe, spec, prompts, seeds, on_step, should_stop, negatives, options)
+        images = _run(pipe, spec, prompts, seeds, on_step, should_stop, negatives, options, level)
     except Exception as e:
-        if not _is_oom(e):
+        if not is_oom(e):
             raise
-        _free(torch)
+        _free()
         if len(seeds) == 1:
             raise
         half = len(seeds) // 2
         on_status(f"Out of memory at a batch of {len(seeds)}; retrying in batches of {half}")
-        first = _run_stepping_down(pipe, spec, prompts[:half], seeds[:half], on_step, on_status, should_stop,
-                                   negatives[:half], options)
+        made = _run_stepping_down(pipe, spec, prompts[:half], seeds[:half], on_step, on_status, should_stop,
+                                  negatives[:half], options, level, on_images, offset)
         if should_stop():
-            return first
-        return first + _run_stepping_down(pipe, spec, prompts[half:], seeds[half:], on_step, on_status, should_stop,
-                                          negatives[half:], options)
+            return made
+        return made + _run_stepping_down(pipe, spec, prompts[half:], seeds[half:], on_step, on_status, should_stop,
+                                         negatives[half:], options, level, on_images, offset + half)
+    if should_stop():
+        return 0
+    on_images(offset, images)
+    return len(images)
 
 
 def _check(model_id: str) -> LocalModel:
@@ -204,19 +260,27 @@ def generate(
     on_step: Callable[[int, int], None],
     on_status: Callable[[str], None],
     should_stop: Callable[[], bool],
+    on_images: Callable[[int, list[Image.Image]], None],
     negatives: list[str] | None = None,
     options: dict | None = None,
-) -> list[Image.Image]:
-    """Blocking. One image per (prompt, seed) pair, in one batched call when memory allows."""
+    level: int = 0,
+) -> int:
+    """Blocking. One image per (prompt, seed) pair, in one batched call when memory allows.
+
+    `options["resolution"]` and `level` come from the supervisor's retry ladder (safety.py).
+    """
     spec = _check(model_id)
+    negatives = negatives or [""] * len(prompts)
     with _lock:
-        pipe = _get(spec, on_status)
-        on_status(f"{spec.name}: generating a batch of {len(seeds)}")
-        images = _run_stepping_down(pipe, spec, prompts, seeds, on_step, on_status, should_stop, negatives, options)
-        return [] if should_stop() else images
+        pipe = _get(spec, level, on_status)
+        size = int((options or {}).get("resolution") or spec.resolution)
+        on_status(f"{spec.name}: generating a batch of {len(seeds)} at {size} px")
+        return _run_stepping_down(pipe, spec, prompts, seeds, on_step, on_status, should_stop, negatives, options, level,
+                                  on_images)
 
 
 CALIBRATION_PROMPT = "A flat geometric logo icon of a fox head built from triangles, two colors"
+CALIBRATION_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
 
 
 def calibrate(
@@ -224,25 +288,39 @@ def calibrate(
     max_batch: int,
     on_status: Callable[[str], None],
     should_stop: Callable[[], bool],
+    on_row: Callable[[dict], None],
+    resolution: int | None = None,
+    level: int = 0,
+    on_step: Callable[[int, int], None] | None = None,
 ) -> dict:
     """Time batch sizes 1, 2, 4, ... and record peak GPU memory for each.
 
     Stops at the first out-of-memory, when a batch spills past the card's
     memory (Windows then pages into shared system memory and gets very slow),
-    or at max_batch.
+    or at max_batch. Each row also goes to on_row as soon as it is measured.
     """
     spec = _check(model_id)
-    torch = _torch()
-    cuda = torch.cuda.is_available() and system.device_kind() == "cuda"
-    total_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if cuda else None
+    options = {"resolution": resolution} if resolution else None
+    step = on_step or (lambda *_: None)
+    cuda = False
+    total_gb = None
+    if spec.pipeline != "fake":
+        torch = _torch()
+        cuda = torch.cuda.is_available() and system.device_kind() == "cuda"
+        total_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if cuda else None
     results: list[dict] = []
+
+    def add(row: dict) -> None:
+        results.append(row)
+        on_row(row)
+
     with _lock:
         t0 = time.perf_counter()
-        pipe = _get(spec, on_status)
+        pipe = _get(spec, level, on_status)
         on_status("Warming up")
-        _run(pipe, spec, [CALIBRATION_PROMPT], [1], lambda *_: None, should_stop)
+        _run(pipe, spec, [CALIBRATION_PROMPT], [1], step, should_stop, options=options, level=level)
         load_s = time.perf_counter() - t0
-        sizes = [b for b in (1, 2, 3, 4, 6, 8, 12, 16) if b <= max_batch]
+        sizes = [b for b in CALIBRATION_SIZES if b <= max_batch]
         for b in sizes:
             if should_stop():
                 break
@@ -253,32 +331,32 @@ def calibrate(
                 per = (z["peak_gb"] - a["peak_gb"]) / (z["batch"] - a["batch"])
                 predicted = z["peak_gb"] + per * (b - z["batch"])
                 if predicted > total_gb:
-                    results.append({"batch": b, "ok": False,
-                                    "error": f"skipped, would need about {predicted:.1f} GB"})
+                    add({"batch": b, "ok": False, "error": f"skipped, would need about {predicted:.1f} GB"})
                     break
             on_status(f"Testing a batch of {b}")
-            _free(torch)
+            _free()
             if cuda:
                 torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
             try:
-                _run(pipe, spec, [CALIBRATION_PROMPT] * b, list(range(1, b + 1)), lambda *_: None, should_stop)
+                _run(pipe, spec, [CALIBRATION_PROMPT] * b, list(range(1, b + 1)), step, should_stop,
+                     options=options, level=level)
             except Exception as e:
-                if not _is_oom(e):
+                if not is_oom(e):
                     raise
-                _free(torch)
-                results.append({"batch": b, "ok": False, "error": "out of memory"})
+                _free()
+                add({"batch": b, "ok": False, "error": "out of memory"})
                 break
             elapsed = time.perf_counter() - start
             peak = torch.cuda.max_memory_reserved() / 1e9 if cuda else None
             row = {"batch": b, "ok": True, "seconds": round(elapsed, 2), "per_image": round(elapsed / b, 2),
                    "peak_gb": round(peak, 2) if peak is not None else None}
-            results.append(row)
             if total_gb and peak and peak > total_gb:
                 row["note"] = "spilled past the card's memory into system RAM, so it slowed down"
-                break
-            if total_gb and peak and peak > total_gb * 0.95:
+            elif total_gb and peak and peak > total_gb * 0.95:
                 row["note"] = "at the card's memory limit"
+            add(row)
+            if "note" in row:
                 break
             ok = [r for r in results if r["ok"]]
             # Two sizes in a row slower per image than the best: bigger won't help.
@@ -287,28 +365,4 @@ def calibrate(
             ):
                 break
     return {"model_id": model_id, "device": system.device_kind(), "vram_gb": round(total_gb, 1) if total_gb else None,
-            "load_seconds": round(load_s, 1), "results": results, "options": calibration_options(results, total_gb)}
-
-
-def calibration_options(results: list[dict], total_gb: float | None) -> list[dict]:
-    ok = [r for r in results if r["ok"]]
-    if not ok:
-        return []
-    fastest = min(ok, key=lambda r: r["per_image"])
-    balanced = next(
-        (r for r in ok if r["per_image"] <= fastest["per_image"] * 1.15
-         and (not total_gb or not r["peak_gb"] or r["peak_gb"] <= total_gb * 0.8)),
-        fastest,
-    )
-    one = ok[0]
-    options, seen = [], set()
-    for key, label, r in (
-        ("fastest", "Fastest overall", fastest),
-        ("single", "One image at a time (lowest VRAM)", one),
-        ("balanced", "Fast, with VRAM to spare", balanced),
-    ):
-        if r["batch"] in seen:
-            continue
-        seen.add(r["batch"])
-        options.append({"key": key, "label": label, **r})
-    return options
+            "load_seconds": round(load_s, 1), "results": results}

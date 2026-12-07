@@ -15,8 +15,6 @@ from logo_gen import paths
 
 logger = logging.getLogger(__name__)
 
-UPSCALED_DIR = paths.UPSCALED_DIR
-
 # --- Model URLs ---
 _MODELS = {
     "realesrgan-anime": {
@@ -40,6 +38,7 @@ _MODELS = {
 }
 
 METHODS = {k: v["name"] for k, v in _MODELS.items()}
+AI_METHODS = ("realesrgan-anime", "realesrgan-general")
 
 # Scale factor options
 SCALES = {
@@ -155,7 +154,7 @@ def _tiled_inference(model, tensor, tile_size: int = 512, scale: int = 4):
     return output / count.clamp(min=1)
 
 
-def _upscale_ai(image: np.ndarray, method: str, scale: int) -> np.ndarray:
+def _upscale_ai(image: np.ndarray, method: str, scale: int, tile: int = 512) -> np.ndarray:
     """Upscale with Real-ESRGAN via spandrel."""
     import torch
 
@@ -176,7 +175,7 @@ def _upscale_ai(image: np.ndarray, method: str, scale: int) -> np.ndarray:
     tensor = tensor.to(device)
 
     with torch.no_grad():
-        output = _tiled_inference(model, tensor, tile_size=512, scale=native_scale)
+        output = _tiled_inference(model, tensor, tile_size=tile, scale=native_scale)
 
     # Back to numpy
     output_np = (output.squeeze(0).permute(1, 2, 0).cpu().clamp(0, 1).numpy() * 255).astype(np.uint8)
@@ -218,12 +217,14 @@ def upscale_image(
     image_path: Path,
     method: str = "lanczos",
     scale: int = 4,
+    tile: int = 512,
 ) -> Path:
     """Upscale an image and save to the upscaled directory.
 
-    Returns path to the upscaled image.
+    Returns path to the upscaled image. Real-ESRGAN runs on the GPU in tiles of `tile` pixels;
+    call it through supervisor.upscale so a native crash takes down the runner process, not the server.
     """
-    UPSCALED_DIR.mkdir(parents=True, exist_ok=True)
+    paths.UPSCALED_DIR.mkdir(parents=True, exist_ok=True)
 
     img = np.array(Image.open(image_path).convert("RGBA"))
 
@@ -231,22 +232,22 @@ def upscale_image(
         raise ValueError(f"Unknown upscale method {method}")
     if scale not in SCALES.values():
         raise ValueError(f"Scale must be one of {sorted(SCALES.values())}")
-    if method in ("realesrgan-anime", "realesrgan-general"):
+    if method in AI_METHODS:
         from logo_gen import system
 
         if not system.local_stack_installed():
             raise ValueError("Real-ESRGAN needs local model support (PyTorch). Install it on the Models page, "
                              "or use Lanczos.")
-        result = _upscale_ai(img, method, scale)
+        result = _upscale_ai(img, method, scale, tile)
     elif method == "cubic":
         result = _upscale_cubic(img, scale)
     else:
         result = _upscale_lanczos(img, scale)
 
-    out_path = UPSCALED_DIR / f"{image_path.stem}_{method}_{scale}x.png"
+    out_path = paths.UPSCALED_DIR / f"{image_path.stem}_{method}_{scale}x.png"
     i = 2
     while out_path.exists():
-        out_path = UPSCALED_DIR / f"{image_path.stem}_{method}_{scale}x_{i}.png"
+        out_path = paths.UPSCALED_DIR / f"{image_path.stem}_{method}_{scale}x_{i}.png"
         i += 1
     Image.fromarray(result).save(out_path)
 

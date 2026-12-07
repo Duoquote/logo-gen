@@ -67,6 +67,8 @@ def _manifest(spec: LocalModel) -> dict | None:
 
 
 def is_installed(spec: LocalModel) -> bool:
+    if spec.pipeline == "fake":  # test-only models have no files
+        return True
     man = _manifest(spec)
     if not man or not man.get("complete"):
         return False
@@ -350,9 +352,9 @@ async def cancel_install(spec: LocalModel) -> dict:
 
 async def uninstall(spec: LocalModel) -> dict:
     await cancel_install(spec)
-    from logo_gen.local_models import diffusion
+    from logo_gen.local_models import supervisor
 
-    diffusion.unload(spec.id)
+    await asyncio.to_thread(supervisor.release, spec.id)
     root = model_dir(spec)
     if root.exists():
         await asyncio.to_thread(shutil.rmtree, root, ignore_errors=True)

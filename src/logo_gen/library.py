@@ -121,6 +121,16 @@ CREATE TABLE IF NOT EXISTS calibrations (
     created_at REAL NOT NULL,
     data TEXT NOT NULL
 );
+
+-- Per local model and device: the settings that last crashed the runner process and the
+-- safest ones that worked after it, so the next job starts from those (local_models/safety.py).
+CREATE TABLE IF NOT EXISTS local_safety (
+    model_id TEXT NOT NULL,
+    device TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (model_id, device)
+);
 """
 
 
@@ -419,6 +429,26 @@ def get_calibration(model_id: str) -> dict | None:
     if not rows:
         return None
     return json.loads(rows[0]["data"]) | {"created_at": rows[0]["created_at"]}
+
+
+# ── Local model crash history ────────────────────────────────────────
+
+
+def get_local_safety(model_id: str, device: str) -> dict | None:
+    rows = _q("SELECT * FROM local_safety WHERE model_id = ? AND device = ?", (model_id, device))
+    if not rows:
+        return None
+    return json.loads(rows[0]["data"]) | {"updated_at": rows[0]["updated_at"]}
+
+
+def save_local_safety(model_id: str, device: str, data: dict) -> None:
+    data = {k: v for k, v in data.items() if k != "updated_at"}
+    _x("INSERT OR REPLACE INTO local_safety (model_id, device, updated_at, data) VALUES (?, ?, ?, ?)",
+       (model_id, device, time.time(), json.dumps(data)))
+
+
+def delete_local_safety(model_id: str, device: str) -> None:
+    _x("DELETE FROM local_safety WHERE model_id = ? AND device = ?", (model_id, device))
 
 
 def import_existing() -> int:
