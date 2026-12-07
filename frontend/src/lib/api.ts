@@ -160,6 +160,23 @@ export interface LocalModel {
   batch_source: "calibrated" | "default"
   calibration: Calibration | null
   cap: number
+  /** What crashed the local model process before, and what jobs start with because of it. */
+  safety: LocalSafety | null
+}
+
+/** Settings for one local run: batch size, resolution and memory-saving level (0 to 2). */
+export interface RunSettings {
+  batch: number
+  resolution: number
+  level: number
+}
+
+export interface LocalSafety {
+  text: string
+  safe: (RunSettings & { at: number }) | null
+  crashed: (RunSettings & { cause: string; at: number }) | null
+  crashes: number
+  updated_at: number
 }
 
 export interface CalibrationRow {
@@ -181,9 +198,12 @@ export interface Calibration {
   model_id: string
   device: string
   vram_gb: number | null
-  load_seconds: number
+  load_seconds: number | null
   results: CalibrationRow[]
   options: CalibrationOption[]
+  resolution?: number
+  level?: number
+  notes?: string[]
   created_at?: number
 }
 
@@ -296,7 +316,16 @@ export interface Job {
   message: string
   errors: string[]
   image_ids: string[]
-  result: { prompts?: Prompt[]; rendered?: RenderedPrompt[]; images?: number; source_id?: string } & Partial<Calibration>
+  result: {
+    prompts?: Prompt[]
+    rendered?: RenderedPrompt[]
+    images?: number
+    source_id?: string
+    /** Images that were not made, with the reason (a local model that kept crashing, for example). */
+    failed?: JobFailure[]
+    /** Local models that crashed and then worked with safer settings. */
+    recovered?: { model: string; from: RunSettings; to: RunSettings; cause: string; crashes: number }[]
+  } & Partial<Calibration>
   created_at: number
   finished_at: number | null
   cost: number
@@ -304,6 +333,13 @@ export interface Job {
   local_images: number
   chat_id: string | null
   notes: string[]
+}
+
+export interface JobFailure {
+  model: string
+  count: number
+  reason: string
+  concepts: string[]
 }
 
 export interface ImageItem {

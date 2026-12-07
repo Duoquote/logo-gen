@@ -22,6 +22,8 @@ export function JobProgress({ job, compact = false }: { job: Job; compact?: bool
   const running = job.status === "running"
   const pct = job.total ? Math.round((job.done / job.total) * 100) : 0
   const cost = jobCostLabel(job)
+  // A failed job's message is its first error, which is listed below anyway.
+  const message = job.status === "error" && !compact && job.errors.includes(job.message) ? "Failed" : job.message
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -29,7 +31,7 @@ export function JobProgress({ job, compact = false }: { job: Job; compact?: bool
         {running && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-muted-foreground" />}
         <span className="min-w-0 flex-1 truncate">
           {compact && <span className="font-medium">{job.title} · </span>}
-          <span className="text-muted-foreground">{job.message || (running ? "Starting" : job.status)}</span>
+          <span className="text-muted-foreground">{message || (running ? "Starting" : job.status)}</span>
         </span>
         {cost && <span className="text-muted-foreground tabular-nums" title="Spend for this job">{cost}</span>}
         {running && (

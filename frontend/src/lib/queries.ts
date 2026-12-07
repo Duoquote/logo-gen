@@ -180,6 +180,7 @@ export const useInstallModel = () => useLocalModelAction((id) => `/local-models/
 export const useCancelInstall = () => useLocalModelAction((id) => `/local-models/${id}/cancel`, "post")
 export const useUninstallModel = () => useLocalModelAction((id) => `/local-models/${id}`, "del")
 export const useCheckAccess = () => useLocalModelAction((id) => `/local-models/${id}/check-access`, "post")
+export const useResetSafety = () => useLocalModelAction((id) => `/local-models/${id}/safety`, "del")
 
 export function useInstallRuntime() {
   const qc = useQueryClient()

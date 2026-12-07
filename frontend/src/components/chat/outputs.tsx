@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { FailedTile, failedCount } from "@/components/failed-tile"
 import { JobProgress } from "@/components/job-progress"
 import { Button } from "@/components/ui/button"
 import {
@@ -42,16 +43,20 @@ export function Outputs({
   onUseDirection: (img: ChatOutput) => void
 }) {
   const running = jobs.filter((j) => j.status === "running")
-  const failed = jobs.filter((j) => j.status === "error")
-  const pending = running.reduce((n, j) => n + Math.max(0, j.total - j.image_ids.length), 0)
-  if (!images.length && !running.length && !failed.length) return null
+  // Finished jobs stay visible when they failed, or when a local model crashed and they say what they changed.
+  const finished = jobs.filter(
+    (j) => j.status === "error" || (j.status === "done" && (j.result.failed?.length || j.result.recovered?.length)),
+  )
+  const failures = jobs.flatMap((j) => j.result.failed ?? [])
+  const pending = running.reduce((n, j) => n + Math.max(0, j.total - j.image_ids.length - failedCount(j)), 0)
+  if (!images.length && !running.length && !finished.length) return null
 
   return (
     <div className="flex flex-col gap-2">
       {running.map((j) => (
         <JobProgress key={j.id} job={j} />
       ))}
-      {failed.map((j) => (
+      {finished.map((j) => (
         <JobProgress key={j.id} job={j} />
       ))}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
@@ -67,6 +72,9 @@ export function Outputs({
         ))}
         {Array.from({ length: Math.min(pending, 12) }, (_, i) => (
           <Skeleton key={`p${i}`} className="aspect-square w-full" />
+        ))}
+        {failures.map((f, i) => (
+          <FailedTile key={`f${i}`} failure={f} />
         ))}
       </div>
     </div>

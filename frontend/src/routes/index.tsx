@@ -2,6 +2,7 @@ import { useState } from "react"
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { Loader2Icon, WandSparklesIcon } from "lucide-react"
 
+import { failedCount } from "@/components/failed-tile"
 import { ImageDialog } from "@/components/image-dialog"
 import { ImageGrid } from "@/components/image-grid"
 import { JobProgress } from "@/components/job-progress"
@@ -49,7 +50,7 @@ function GeneratePage() {
   const recent = useImages({ kind: "generated", limit: 24 })
 
   const running = job.data?.status === "running"
-  const pending = running ? Math.max(0, (job.data?.total ?? 0) - (jobImages.data?.length ?? 0)) : 0
+  const pending = running ? Math.max(0, (job.data?.total ?? 0) - (jobImages.data?.length ?? 0) - failedCount(job.data)) : 0
 
   const submit = () => {
     if (!brief.trim() || !s) return
@@ -165,6 +166,7 @@ function GeneratePage() {
           <ImageGrid
             images={jobImages.data ?? []}
             pending={pending}
+            failures={job.data.result.failed}
             onOpen={(id) => navigate({ search: (prev) => ({ ...prev, image: id }) })}
           />
         </section>

@@ -1,5 +1,16 @@
 import { Link } from "@tanstack/react-router"
-import { CheckIcon, DownloadIcon, ExternalLinkIcon, GaugeIcon, Loader2Icon, PauseIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
+import {
+  CheckIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  GaugeIcon,
+  Loader2Icon,
+  PauseIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  ShieldAlertIcon,
+  Trash2Icon,
+} from "lucide-react"
 
 import { JobProgress } from "@/components/job-progress"
 import { useRankings } from "@/lib/rankings"
@@ -15,7 +26,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
@@ -30,6 +41,7 @@ import {
   useJob,
   useJobs,
   useLocalModels,
+  useResetSafety,
   useSettings,
   useUninstallModel,
   useUpdateSettings,
@@ -194,6 +206,7 @@ function ModelCard({ m }: { m: LocalModel }) {
           </span>
         )}
         {m.state === "error" && <p className="text-destructive">{m.message}</p>}
+        {m.safety && <CrashHistory m={m} />}
         {m.installed && m.runs_here !== "no" && <SpeedTest m={m} />}
       </CardContent>
       <CardFooter className="gap-2">
@@ -234,6 +247,32 @@ function ModelCard({ m }: { m: LocalModel }) {
   )
 }
 
+/** What crashed this model's process before, and the safer settings jobs start from because of it. */
+function CrashHistory({ m }: { m: LocalModel }) {
+  const reset = useResetSafety()
+  const s = m.safety!
+  return (
+    <Alert variant={s.safe ? "default" : "destructive"}>
+      <ShieldAlertIcon />
+      <AlertTitle>{s.safe ? "Running with safer settings" : "Keeps crashing"}</AlertTitle>
+      <AlertDescription>
+        <p>{s.text}</p>
+        <p>
+          {s.safe
+            ? "New jobs start from these settings. Reset to try the normal ones again."
+            : "Jobs with this model fail. Reset to try again, for example after a driver update."}
+        </p>
+      </AlertDescription>
+      <AlertAction>
+        <Button size="xs" variant="outline" disabled={reset.isPending} onClick={() => reset.mutate(m.id)}>
+          <RotateCcwIcon />
+          Reset
+        </Button>
+      </AlertAction>
+    </Alert>
+  )
+}
+
 function SpeedTest({ m }: { m: LocalModel }) {
   const jobs = useJobs()
   const start = useCalibrate()
@@ -252,6 +291,9 @@ function SpeedTest({ m }: { m: LocalModel }) {
         <span className="flex-1">
           Batch size: <span className="font-medium">{m.batch}</span> at a time
           <span className="text-muted-foreground"> ({m.batch_source === "calibrated" ? "picked from a speed test" : "default"})</span>
+          {m.safety?.safe && m.safety.safe.batch < m.batch && (
+            <span className="text-muted-foreground">, {m.safety.safe.batch} at a time for now after a crash</span>
+          )}
         </span>
         <Button size="xs" variant="outline" disabled={busy || start.isPending} onClick={() => start.mutate(m.id)}>
           {busy ? <Loader2Icon className="animate-spin" /> : <GaugeIcon />}
@@ -297,8 +339,15 @@ function SpeedTest({ m }: { m: LocalModel }) {
             </tbody>
           </table>
           <span className="text-muted-foreground">
-            {cal.vram_gb ? `${cal.vram_gb} GB card. ` : ""}Loading the model took {cal.load_seconds} s and isn't counted.
+            {cal.vram_gb ? `${cal.vram_gb} GB card. ` : ""}
+            {cal.load_seconds != null && `Loading the model took ${cal.load_seconds} s and isn't counted. `}
+            {cal.resolution && cal.resolution !== m.resolution ? `Tested at ${cal.resolution} px after a crash.` : ""}
           </span>
+          {cal.notes?.map((n) => (
+            <span key={n} className="text-muted-foreground">
+              {n}
+            </span>
+          ))}
           <div className="flex flex-wrap gap-2">
             {cal.options.map((o) => (
               <Button

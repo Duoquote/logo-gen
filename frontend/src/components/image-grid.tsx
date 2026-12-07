@@ -1,7 +1,8 @@
 import { HeartIcon } from "lucide-react"
 
+import { FailedTile } from "@/components/failed-tile"
 import { Skeleton } from "@/components/ui/skeleton"
-import type { ImageItem } from "@/lib/api"
+import type { ImageItem, JobFailure } from "@/lib/api"
 import { shortModel } from "@/lib/format"
 import { useToggleFavorite } from "@/lib/queries"
 import { cn } from "@/lib/utils"
@@ -10,11 +11,13 @@ export function ImageGrid({
   images,
   onOpen,
   pending = 0,
+  failures = [],
   className,
 }: {
   images: ImageItem[]
   onOpen: (id: string) => void
   pending?: number
+  failures?: JobFailure[]
   className?: string
 }) {
   const fav = useToggleFavorite()
@@ -22,6 +25,9 @@ export function ImageGrid({
     <div className={cn("grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3", className)}>
       {Array.from({ length: pending }).map((_, i) => (
         <Skeleton key={`p${i}`} className="aspect-square" />
+      ))}
+      {failures.map((f, i) => (
+        <FailedTile key={`f${i}`} failure={f} />
       ))}
       {images.map((img) => (
         <figure key={img.id} className="group relative border bg-card">
