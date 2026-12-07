@@ -310,12 +310,20 @@ class Worker:
         stepped = False
         slowest = 0.0
         stop_deadline: float | None = None
+        last_loop = now
         while True:
             try:
                 ev = self._events.get(timeout=0.2)
             except queue.Empty:
                 ev = None
             now = time.monotonic()
+            if now - last_loop > 10:
+                # This loop wakes every 0.2 s. A long gap means the machine slept or the server
+                # stalled, not that the runner hung, so don't count that time against it.
+                gap = now - last_loop
+                last_any += gap
+                last_progress += gap
+            last_loop = now
             if ev is _EOF:
                 return self._died()
             if ev is not None:
@@ -353,7 +361,8 @@ class Worker:
             if stop_deadline is not None and now > stop_deadline:
                 self.kill()
                 return {"ev": "done", "id": cid, "result": {}, "stopped": True, "killed": True}
-            if now - last_any > self.HEARTBEAT_TIMEOUT:
+            # Loading can hold the GIL in C code for a while, so heartbeats get more slack there.
+            if now - last_any > self.HEARTBEAT_TIMEOUT * (4 if phase in ("start", "load") else 1):
                 return self._hung(f"no heartbeat for {int(now - last_any)} s")
             if not steps:
                 limit = self.OP_TIMEOUT
